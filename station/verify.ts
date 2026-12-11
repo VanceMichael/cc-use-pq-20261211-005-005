@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { Lots } from '../grading/lots.js';
-import { TapeDecoder, type FrameOutcome } from '../wire/framing.js';
+import { TapeDecoder, sniffWireVersion, type FrameOutcome } from '../wire/framing.js';
 import { MAX_SAMPLES, lotKey } from '../wire/record.js';
 
 export class TapeVerificationError extends Error {
@@ -10,6 +10,12 @@ export class TapeVerificationError extends Error {
 }
 
 export function verifyTape(tape: Buffer) {
+  // 只支持既有旧带（版本 1/2 单站完整测量）的接收端遇到双工位/组合带时，
+  // 给出第一字节处的明确不可用原因，而不是把新协议误判成普通坏帧。
+  const sniffed = sniffWireVersion(tape);
+  if (sniffed === 3 || sniffed === 4) {
+    throw new TapeVerificationError('legacy-receiver-unsupported', 0);
+  }
   const scanner = new TapeDecoder();
   const lots = new Lots();
   const tapeDigest = createHash('sha256').update(tape).digest('hex');

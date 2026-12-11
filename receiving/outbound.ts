@@ -4,10 +4,10 @@ import {
   isRepresentable,
   isVersion,
   RecordError,
+  type LegacyTapeRecord,
   type OpenRecord,
   type SampleRecord,
   type SealRecord,
-  type TapeRecord,
   type Version,
 } from '../wire/record.js';
 
@@ -32,7 +32,7 @@ export function buildExport(lot: VerifiedLot, version: Version): ExportResult {
   if (incompatible.length > 0) {
     return { ok: false, sequences: incompatible.map(sample => sample.seq) };
   }
-  const records: TapeRecord[] = [lot.open, ...lot.samples, lot.seal];
+  const records: LegacyTapeRecord[] = [lot.open, ...lot.samples, lot.seal];
   const tape = Buffer.concat(records.map(record => encodeFrame(record, version)));
   return {
     ok: true,

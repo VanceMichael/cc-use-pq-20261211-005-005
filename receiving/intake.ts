@@ -8,9 +8,21 @@ import {
   type StoredReceipt,
 } from '../depot/receipts.js';
 import { Lots, type IntakeDecision, type LotView, type SlotView } from '../grading/lots.js';
+import { DualLedger, type DualAssessment, type FruitView, type StationProof, type ProofSummary } from '../grading/dual.js';
 import { TapeDecoder, type FrameOutcome, type Span } from '../wire/framing.js';
-import { assertIdentity, isDigest, lotKey, type LotIdentity, type Version } from '../wire/record.js';
+import {
+  assertIdentity,
+  isDigest,
+  lotKey,
+  type LotIdentity,
+  type StationSide,
+  type Version,
+  type WireVersion,
+} from '../wire/record.js';
 import { buildExport, type VerifiedExport } from './outbound.js';
+import { buildCombinedTape, CombinedBandError } from '../station/combined.js';
+import { parseStationProofTape } from '../station/proof.js';
+import { TapeVerificationError } from '../station/verify.js';
 
 export const MAX_OUTCOMES = 4096;
 export const MAX_EVIDENCE_SPAN = 4096;
@@ -24,7 +36,15 @@ export class IntakeError extends Error {
 
 export type FrameReceipt = Span & (
   | { status: 'invalid'; code: string }
-  | { status: IntakeDecision; version: Version; station: string; lot: string; seq: number }
+  | {
+      status: IntakeDecision;
+      version: WireVersion;
+      station: string;
+      lot: string;
+      seq: number;
+      side?: StationSide;
+      fruit?: string;
+    }
 );
 
 export type Receipt = {
@@ -37,10 +57,20 @@ export type Receipt = {
 };
 
 export type UploadResult = { receipt: Receipt; replay: boolean };
-export type LotPage = { items: LotView[]; next: string | null };
+export type LotOverview = LotView & { dual?: DualAssessment };
+export type LotPage = { items: LotOverview[]; next: string | null };
+
+export type CombinedExport = {
+  tape: Buffer;
+  digest: string;
+  tapeDigest: string;
+  assessment: DualAssessment;
+  scale: { proofId: string; sealDigest: string; receipt: string };
+  sugar: { proofId: string; sealDigest: string; receipt: string };
+};
 
 function decode(tape: Buffer): FrameOutcome[] {
-  const scanner = new TapeDecoder();
+  const scanner = new TapeDecoder({ dual: true });
   const outcomes: FrameOutcome[] = [];
   function add(outcome: FrameOutcome): void {
     if (outcomes.length === MAX_OUTCOMES) {
@@ -73,8 +103,30 @@ function duplicateResult(receipt: Receipt): UploadResult {
   return { replay: true, receipt: structuredClone(receipt) };
 }
 
+function dualToLotView(identity: LotIdentity, dual: DualAssessment): LotView {
+  const status = {
+    ready: 'verified',
+    incomplete: 'incomplete',
+    review: 'conflict',
+    inconsistent: 'inconsistent',
+  } as const;
+  return {
+    ...identity,
+    status: status[dual.status],
+    expected: dual.expected,
+    observedSamples: dual.completeFruits,
+    missing: [],
+    conflicts: [],
+    unexpected: [],
+    reason: null,
+    digest: dual.digest,
+    grades: dual.grades,
+  };
+}
+
 export class Intake {
   readonly #lots = new Lots();
+  readonly #dual = new DualLedger();
   readonly #receipts = new Map<string, Receipt>();
   #ordinal = 0;
   #storedBytes = 0;
@@ -131,11 +183,33 @@ export class Intake {
         return { status: 'invalid', code: frame.code, start, end };
       }
       const { station, lot, seq } = frame.record;
-      const status = this.#lots.add(frame.record, { start, end, receipt: stored.id, version: frame.version });
       affected.add(lotKey(frame.record));
+      const evidence = { start, end, receipt: stored.id, version: frame.version };
+      let status: IntakeDecision;
+      if (frame.version === 3 &&
+          (frame.record.kind === 'station-open' || frame.record.kind === 'station-sample' ||
+            frame.record.kind === 'station-seal')) {
+        status = this.#dual.addFrame(frame.record, evidence) as IntakeDecision;
+      } else if (frame.version <= 2) {
+        status = this.#lots.add(frame.record, evidence);
+      } else {
+        // 版本 4 组合带帧若被直接投递到收件口，只登记为有效帧，
+        // 组合带的权威核验走站点工具或 /combined 出带。
+        status = 'recorded';
+      }
       counts[status]++;
-      return { status, start, end, version: frame.version, station, lot, seq };
+      const receiptFrame: FrameReceipt = {
+        status, start, end, version: frame.version, station, lot, seq,
+      };
+      if (frame.record.kind === 'station-sample') {
+        receiptFrame.side = frame.record.side;
+        receiptFrame.fruit = frame.record.fruit;
+      } else if (frame.record.kind === 'station-open' || frame.record.kind === 'station-seal') {
+        receiptFrame.side = frame.record.side;
+      }
+      return receiptFrame;
     });
+    this.#dual.ingestReceipt(stored, outcomes);
     const receipt = { id: stored.id, ordinal: stored.ordinal, bytes: stored.tape.length,
       counts, frames, lots: [...affected].sort() };
     this.#receipts.set(receipt.id, receipt);
@@ -208,14 +282,98 @@ export class Intake {
     });
   }
 
-  async lot(identity: LotIdentity): Promise<LotView> {
+  #overview(identity: LotIdentity): LotOverview {
+    const legacy = this.#lots.review(identity);
+    const dual = this.#dual.review(identity, legacy);
+    if (!legacy && !dual) {
+      throw new IntakeError('lot-not-found', 404);
+    }
+    if (legacy) {
+      return { ...legacy.view, ...(dual ? { dual } : {}) };
+    }
+    return { ...dualToLotView(identity, dual!), dual: dual! };
+  }
+
+  async lot(identity: LotIdentity): Promise<LotOverview> {
+    assertIdentity(identity);
+    return this.#withCurrent(() => this.#overview(identity));
+  }
+
+  async dual(identity: LotIdentity): Promise<DualAssessment> {
     assertIdentity(identity);
     return this.#withCurrent(() => {
-      const review = this.#lots.review(identity);
-      if (!review) {
+      const dual = this.#dual.review(identity, this.#lots.review(identity));
+      if (!dual) {
         throw new IntakeError('lot-not-found', 404);
       }
-      return review.view;
+      return dual;
+    });
+  }
+
+  async proofs(identity: LotIdentity): Promise<ProofSummary[]> {
+    assertIdentity(identity);
+    return this.#withCurrent(() => this.#dual.proofSummaries(identity));
+  }
+
+  async proof(identity: LotIdentity, proofId: string): Promise<StationProof> {
+    assertIdentity(identity);
+    return this.#withCurrent(() => {
+      const proof = this.#dual.proof(identity, proofId);
+      if (!proof) {
+        throw new IntakeError('proof-not-found', 404);
+      }
+      return structuredClone(proof);
+    });
+  }
+
+  /** 从工作库保留的原始收件字节按封签覆盖坐标重新核验一份证明。 */
+  async verifyProof(identity: LotIdentity, proofId: string): Promise<unknown> {
+    assertIdentity(identity);
+    return this.#withCurrent(async () => {
+      const proof = this.#dual.proof(identity, proofId);
+      if (!proof) {
+        throw new IntakeError('proof-not-found', 404);
+      }
+      const receipt = this.#receipts.get(proof.receipt);
+      if (!receipt) {
+        throw new DepotError('corrupt-depot', '证明对应的收件登记缺失');
+      }
+      const stored = await this.depot.read(receipt.ordinal);
+      if (stored.id !== proof.receipt) {
+        throw new DepotError('corrupt-depot', '原始收件与已登记摘要不一致');
+      }
+      const segment = stored.tape.subarray(proof.segmentStart, proof.segmentEnd);
+      try {
+        const parsed = parseStationProofTape(segment);
+        return {
+          proofId,
+          side: proof.side,
+          sealValid: true,
+          code: null,
+          sealDigest: parsed.seal.digest,
+          recomputedDigest: parsed.recomputedDigest,
+          sourceTapeDigest: parsed.tapeDigest,
+          coverage: { count: parsed.rows.length, fruits: parsed.rows.map(row => row.fruit) },
+        };
+      } catch (error) {
+        if (error instanceof TapeVerificationError) {
+          return { proofId, side: proof.side, sealValid: false, code: error.code,
+            position: error.position, sealDigest: proof.sealDigest };
+        }
+        throw error;
+      }
+    });
+  }
+
+  async fruits(identity: LotIdentity, offset = 0, limit = 20): Promise<{
+    items: FruitView[]; total: number; nextOffset: number | null;
+  }> {
+    assertIdentity(identity);
+    return this.#withCurrent(() => {
+      if (!this.#dual.review(identity)) {
+        throw new IntakeError('lot-not-found', 404);
+      }
+      return this.#dual.fruits(identity, offset, limit);
     });
   }
 
@@ -232,8 +390,14 @@ export class Intake {
 
   async list(station: string | undefined, after: string | undefined, limit: number): Promise<LotPage> {
     return this.#withCurrent(() => {
-      const keys = this.#lots.keys(station, after, limit + 1);
-      const items = keys.slice(0, limit).map(identity => this.#lots.review(identity)!.view);
+      const legacyKeys = this.#lots.keys(station, after, 100_000).map(lotKey);
+      const dualKeys = this.#dual.keys(station, after).map(lotKey);
+      const keys = [...new Set([...legacyKeys, ...dualKeys])].sort();
+      const pageKeys = keys.slice(0, limit);
+      const items = pageKeys.map(key => {
+        const slash = key.indexOf('/');
+        return this.#overview({ station: key.slice(0, slash), lot: key.slice(slash + 1) });
+      });
       const tail = items.at(-1);
       return { items, next: keys.length > limit && tail ? lotKey(tail) : null };
     });
@@ -243,17 +407,74 @@ export class Intake {
     assertIdentity(identity);
     return this.#withCurrent(() => {
       const review = this.#lots.review(identity);
-      if (!review) {
-        throw new IntakeError('lot-not-found', 404);
+      const dual = this.#dual.review(identity, review);
+      if (review?.verified) {
+        const result = buildExport(review.verified, version);
+        if (!result.ok) {
+          throw new IntakeError('precision-loss', 422, { sequences: result.sequences });
+        }
+        return result.export;
       }
-      if (!review.verified) {
+      if (dual && dual.status !== 'ready') {
+        throw new IntakeError('dual-not-ready', 409, dual);
+      }
+      if (dual?.status === 'ready') {
+        throw new IntakeError('legacy-band-unavailable', 409, {
+          reason: 'dual-station-combined-required',
+          message: '该包装批只能由秤台与糖度台两份经果号连接的证明证成，旧版单站完整带无法合成；请取组合带。',
+          combined: `/lots/${lotKey(identity)}/combined`,
+          adopted: dual.adopted,
+        });
+      }
+      if (review) {
         throw new IntakeError('lot-not-verified', 409, review.view);
       }
-      const result = buildExport(review.verified, version);
-      if (!result.ok) {
-        throw new IntakeError('precision-loss', 422, { sequences: result.sequences });
+      throw new IntakeError('lot-not-found', 404);
+    });
+  }
+
+  /** 线上出带：由当前一致的双工位证据组装组合带（内嵌两份原始源证明）。 */
+  async combined(identity: LotIdentity): Promise<CombinedExport> {
+    assertIdentity(identity);
+    return this.#withCurrent(async () => {
+      const legacy = this.#lots.review(identity);
+      const assessment = this.#dual.review(identity, legacy);
+      if (!assessment) {
+        throw new IntakeError('lot-not-found', 404);
       }
-      return result.export;
+      if (assessment.status !== 'ready' || !assessment.adopted.scale || !assessment.adopted.sugar) {
+        throw new IntakeError('dual-not-ready', 409, assessment);
+      }
+      const scaleProof = this.#dual.proof(identity, assessment.adopted.scale)!;
+      const sugarProof = this.#dual.proof(identity, assessment.adopted.sugar)!;
+      const scaleReceipt = this.#receipts.get(scaleProof.receipt);
+      const sugarReceipt = this.#receipts.get(sugarProof.receipt);
+      if (!scaleReceipt || !sugarReceipt) {
+        throw new DepotError('corrupt-depot', '组合带引用的源证明收件登记缺失');
+      }
+      const [scaleStored, sugarStored] = await Promise.all([
+        this.depot.read(scaleReceipt.ordinal),
+        this.depot.read(sugarReceipt.ordinal),
+      ]);
+      const scaleSegment = scaleStored.tape.subarray(scaleProof.segmentStart, scaleProof.segmentEnd);
+      const sugarSegment = sugarStored.tape.subarray(sugarProof.segmentStart, sugarProof.segmentEnd);
+      let built;
+      try {
+        built = buildCombinedTape(scaleSegment, sugarSegment);
+      } catch (error) {
+        if (error instanceof CombinedBandError) {
+          throw new IntakeError(error.code, 409, assessment);
+        }
+        throw error;
+      }
+      return {
+        tape: built.tape,
+        digest: built.digest,
+        tapeDigest: built.tapeDigest,
+        assessment,
+        scale: { proofId: scaleProof.proofId, sealDigest: scaleProof.sealDigest, receipt: scaleProof.receipt },
+        sugar: { proofId: sugarProof.proofId, sealDigest: sugarProof.sealDigest, receipt: sugarProof.receipt },
+      };
     });
   }
 }

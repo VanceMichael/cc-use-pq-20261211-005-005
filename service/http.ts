@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { DepotError, MAX_RECEIPTS, MAX_UPLOAD_BYTES } from '../depot/receipts.js';
-import { Intake, IntakeError, MAX_OUTCOMES } from '../receiving/intake.js';
+import { Intake, IntakeError, MAX_OUTCOMES, type CombinedExport } from '../receiving/intake.js';
 import {
   isIdentifier,
   isVersion,
@@ -61,6 +61,18 @@ function binary(response: ServerResponse, bytes: Buffer, headers: Record<string,
     ...headers,
   });
   response.end(bytes);
+}
+
+function combinedHeaders(result: CombinedExport): Record<string, string> {
+  return {
+    etag: `"${result.tapeDigest}"`,
+    'x-seal-digest': result.digest,
+    'x-combined-digest': result.digest,
+    'x-tape-version': '4',
+    'x-band-kind': 'combined-dual-station',
+    'x-scale-proof': result.scale.proofId,
+    'x-sugar-proof': result.sugar.proofId,
+  };
 }
 
 function allowed(request: IncomingMessage, response: ServerResponse, method: 'GET' | 'POST'): void {
@@ -169,7 +181,14 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
   if (resource === 'lots' && action === 'tape' && parts.length === 4) {
     allowed(request, response, 'GET');
     const query = queries(url, ['version']);
-    const version = integer(query.get('version'), 'version', 1, 2);
+    const rawVersion = query.get('version');
+    if (rawVersion === '4') {
+      // 版本 4 即双工位组合带，等价于 /lots/{station}/{lot}/combined。
+      const result = await intake.combined(identity(first, second));
+      binary(response, result.tape, combinedHeaders(result));
+      return;
+    }
+    const version = integer(rawVersion, 'version', 1, 2);
     if (!isVersion(version)) {
       throw new IntakeError('version', 400);
     }
@@ -179,6 +198,46 @@ async function route(intake: Intake, request: IncomingMessage, response: ServerR
       'x-seal-digest': result.sealDigest,
       'x-tape-version': String(result.version),
     });
+    return;
+  }
+  if (resource === 'lots' && action === 'dual' && parts.length === 4) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.dual(identity(first, second)));
+    return;
+  }
+  if (resource === 'lots' && action === 'fruits' && parts.length === 4) {
+    allowed(request, response, 'GET');
+    const query = queries(url, ['offset', 'limit']);
+    const offset = query.has('offset')
+      ? integer(query.get('offset'), 'offset', 0, 1_000_000) : 0;
+    const limit = query.has('limit') ? integer(query.get('limit'), 'limit', 1, MAX_PAGE) : DEFAULT_PAGE;
+    json(response, 200, await intake.fruits(identity(first, second), offset, limit));
+    return;
+  }
+  if (resource === 'lots' && action === 'combined' && parts.length === 4) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    const result = await intake.combined(identity(first, second));
+    binary(response, result.tape, combinedHeaders(result));
+    return;
+  }
+  if (resource === 'lots' && action === 'proofs' && parts.length === 4) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, { proofs: await intake.proofs(identity(first, second)) });
+    return;
+  }
+  if (resource === 'lots' && action === 'proofs' && parts.length === 5 && last) {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.proof(identity(first, second), last));
+    return;
+  }
+  if (resource === 'lots' && action === 'proofs' && parts.length === 6 && last && parts[5] === 'verify') {
+    allowed(request, response, 'GET');
+    queries(url, []);
+    json(response, 200, await intake.verifyProof(identity(first, second), last));
     return;
   }
   throw new IntakeError('route-not-found', 404);

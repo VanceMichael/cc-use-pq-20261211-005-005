@@ -7,11 +7,11 @@ import {
   type SampleRecord,
   type SealRecord,
   type TapeRecord,
-  type Version,
+  type WireVersion,
 } from '../wire/record.js';
 import { gradeCounts, missingRanges, sealDigest, type GradeCounts, type MissingRange } from './policy.js';
 
-export type Evidence = Span & { receipt: string; version: Version };
+export type Evidence = Span & { receipt: string; version: WireVersion };
 type Observation = { record: TapeRecord; evidence: Evidence; decision: IntakeDecision };
 type Slot = {
   variants: Map<string, TapeRecord>;

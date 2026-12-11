@@ -1,6 +1,6 @@
 import { sealDigest } from '../grading/policy.js';
 import { encodeFrame, TapeDecoder, type FrameOutcome } from '../wire/framing.js';
-import type { OpenRecord, SampleRecord, SealRecord, TapeRecord, Version } from '../wire/record.js';
+import type { LegacyTapeRecord, OpenRecord, SampleRecord, SealRecord, Version } from '../wire/record.js';
 
 export function makeLot(lot = 'CITRUS-06', station = 'LINE-02', precise = false) {
   const open: OpenRecord = { station, lot, kind: 'open', seq: 0, plan: 'fresh', expected: 3 };
@@ -17,7 +17,7 @@ export function makeLot(lot = 'CITRUS-06', station = 'LINE-02', precise = false)
   return { open, samples, seal, records };
 }
 
-export function tape(records: readonly TapeRecord[], version: Version = 2): Buffer {
+export function tape(records: readonly LegacyTapeRecord[], version: Version = 2): Buffer {
   return Buffer.concat(records.map(record => encodeFrame(record, version)));
 }
 
